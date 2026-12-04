@@ -14,6 +14,8 @@
 #include "GlobalRenderResources.h"
 #include "TextureResource.h"
 
+#include "RenderCommandFence.h"
+
 #include "CompushadyTypes.generated.h"
 
 /**
@@ -511,6 +513,19 @@ namespace Compushady::Blitter
 	COMPUSHADY_API void UnregisterDrawSink();
 }
 
+// One readback slot of a buffer resource: its own staging buffer and GPU fence, so several
+// copies of the same buffer can be in flight at once (see UCompushadyResource::EnqueueReadbackSlot).
+struct FCompushadyReadbackSlot
+{
+	FStagingBufferRHIRef StagingBuffer;
+	FGPUFenceRHIRef Fence;
+	// Passed once the render thread has recorded the copy and written the fence: only then is it
+	// safe to poll the fence from the game thread.
+	FRenderCommandFence RecordedFence;
+	uint32 Size = 0;
+	bool bInFlight = false;
+};
+
 UCLASS(Abstract, BlueprintType)
 class COMPUSHADY_API UCompushadyResource : public UObject, public ICompushadyBindable, public ICompushadySignalable
 {
@@ -635,6 +650,30 @@ public:
 	void MapReadAndExecuteInGameThread(TFunction<void(const void*)> InFunction, const FCompushadySignaled& OnSignaled);
 	bool MapReadAndExecuteSync(TFunction<bool(const void*)> InFunction);
 
+	// Readback slots: non-blocking readback of a buffer with several copies in flight, each in its
+	// own slot (staging buffer + GPU fence). Game thread only.
+
+	// Maximum number of readback slots per resource.
+	static constexpr int32 MaxReadbackSlots = 64;
+
+	// Queues a GPU copy of the whole buffer into readback slot Slot and returns at once. Returns false
+	// (and logs why) if this is not a valid buffer, Slot is out of range or the slot is still in flight.
+	UFUNCTION(BlueprintCallable, Category = "Compushady")
+	bool EnqueueReadbackSlot(const int32 Slot);
+
+	// True if the copy queued in Slot has finished on the GPU. Never blocks.
+	UFUNCTION(BlueprintCallable, Category = "Compushady")
+	bool IsReadbackSlotReady(const int32 Slot) const;
+
+	// True if a copy was queued in Slot and has not been read yet.
+	UFUNCTION(BlueprintCallable, Category = "Compushady")
+	bool IsReadbackSlotInFlight(const int32 Slot) const;
+
+	// Runs InFunction(Data, Size) on the copied bytes of Slot, on the game thread, and frees the slot.
+	// If the copy has not finished: with bWait, waits for that copy only; without, returns false and
+	// leaves the slot in flight.
+	bool MapReadbackSlotAndExecute(const int32 Slot, TFunction<void(const void*, const int64)> InFunction, const bool bWait);
+
 	void MapWriteAndExecute(TFunction<void(void*)> InFunction, const FCompushadySignaled& OnSignaled);
 	void MapWriteAndExecuteInGameThread(TFunction<void(void*)> InFunction, const FCompushadySignaled& OnSignaled);
 	bool MapWriteAndExecuteSync(TFunction<bool(void*)> InFunction);
@@ -702,6 +741,7 @@ protected:
 	FTextureRHIRef ReadbackTextureRHIRef;
 	TArray<uint8> ReadbackCacheBytes;
 	TArray<float> ReadbackCacheFloats;
+	TArray<TSharedPtr<FCompushadyReadbackSlot>> ReadbackSlots;
 };
 
 namespace Compushady
